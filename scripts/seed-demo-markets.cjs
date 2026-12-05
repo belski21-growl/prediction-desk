@@ -3,14 +3,14 @@
  * 1. Patoshi (Satoshi) wallets move before Dec 31, 2026
  * 2. BTC close above $50,000 on Dec 8, 2026
  * Each: 50 mUSDC liquidity, 50% initial price, then buy YES with 5 mUSDC.
+ * Both markets stay OPEN (never resolved here). Devnet only, test money only.
  */
 
 const fs = require("fs");
 const { Connection, Keypair, PublicKey, LAMPORTS_PER_SOL } = require("@solana/web3.js");
 const { AnchorProvider, Wallet } = require("@anchor-lang/core");
-const { getAssociatedTokenAddressSync } = require("@solana/spl-token");
 const { PmAmmClient } = require("@pm-amm/sdk");
-const { i80f48ToNumber, priceFromReserves, estimateSwapOutput } = require("@pm-amm/sdk/math");
+const { marketState, quoteSwap, minOutput } = require("./pm-amm-quote.cjs");
 
 const RPC = "https://api.devnet.solana.com";
 const FAUCET_URL = "https://pm-amm-devnet.vercel.app/api/faucet";
@@ -35,18 +35,24 @@ function loadOrCreateWallet() {
 
 async function ensureSol(conn, pubkey) {
   const bal = await conn.getBalance(pubkey);
-  if (bal >= 0.05 * LAMPORTS_PER_SOL) return bal;
+  if (bal >= 0.2 * LAMPORTS_PER_SOL) return bal;
   console.log("Requesting devnet SOL airdrop...");
   try {
     const sig = await conn.requestAirdrop(pubkey, 1 * LAMPORTS_PER_SOL);
     await conn.confirmTransaction(sig, "confirmed");
   } catch (e) {
-    console.error("Airdrop failed, continuing anyway...");
+    console.error(
+      `Airdrop refused: ${e.message.split("\n")[0]}.\n` +
+      `Get SOL from https://faucet.solana.com (paste the wallet address) ` +
+      `or wait for the pm-AMM faucet SOL reserve to refill, then re-run.`
+    );
+    process.exit(1);
   }
   return conn.getBalance(pubkey);
 }
 
 async function usdcBalance(conn, owner) {
+  const { getAssociatedTokenAddressSync } = require("@solana/spl-token");
   const ata = getAssociatedTokenAddressSync(USDC_MINT, owner);
   try {
     return Number((await conn.getTokenAccountBalance(ata)).value.uiAmount);
@@ -57,9 +63,9 @@ async function usdcBalance(conn, owner) {
 
 async function claimFaucet(conn, owner) {
   const bal = await usdcBalance(conn, owner);
-  if (bal >= 50) {
+  if (bal >= 110) {
     console.log(`Already have ${bal} mUSDC`);
-    return;
+    return null;
   }
   console.log("Claiming faucet...");
   const res = await fetch(FAUCET_URL, {
@@ -70,19 +76,8 @@ async function claimFaucet(conn, owner) {
   const body = await res.json();
   if (!res.ok) throw new Error(`Faucet ${res.status}: ${body.error}`);
   await conn.confirmTransaction(body.signature, "confirmed");
-  console.log(`Faucet: ${body.signature} (${body.amount} mUSDC)`);
-}
-
-function marketState(m, now = Math.floor(Date.now() / 1000)) {
-  const endTs = m.endTs.toNumber();
-  const lZero = i80f48ToNumber(m.lZero);
-  const lEff = lZero * Math.sqrt(Math.max(endTs - now, 1));
-  const lLast = lZero * Math.sqrt(Math.max(endTs - m.lastAccrualTs.toNumber(), 1));
-  const scale = lLast > 0 ? lEff / lLast : 0;
-  const x = i80f48ToNumber(m.reserveYes) * scale;
-  const y = i80f48ToNumber(m.reserveNo) * scale;
-  const price = lEff > 0 ? priceFromReserves(x, y, lEff) : 0.5;
-  return { x, y, lEff, price, endTs };
+  console.log(`Faucet: ${body.signature} (${body.amount} mUSDC${body.sol ? ` + ${body.sol} SOL` : ""})`);
+  return body.signature;
 }
 
 function solscanTx(sig) {
@@ -93,18 +88,20 @@ function solscanAccount(addr) {
   return `https://solscan.io/account/${addr}?cluster=devnet`;
 }
 
-async function createAndBuyYes(client, marketPubkey, name, endTs, liquidityUsdc = 50, buyAmountUsdc = 5) {
+async function createAndBuyYes(client, name, endTs, liquidityUsdc = 50, buyAmountUsdc = 5) {
   console.log(`\n--- Creating market: ${name} ---`);
   const durationSecs = Math.max(endTs - Math.floor(Date.now() / 1000), 300);
   console.log(`Duration: ${durationSecs}s, Liquidity: ${liquidityUsdc} mUSDC, Price: 50%`);
 
-  const { marketId, marketPda } = await client.send.createMarket({
+  const { marketId, marketPda, signature: createSig } = await client.send.createMarket({
     name,
     durationSecs,
     initialPriceBps: 5000,
     depositUsdc: liquidityUsdc,
   });
+  const marketPubkey = new PublicKey(marketPda);
   console.log(`Market created: ${marketPda} (ID: ${marketId})`);
+  console.log(`Create TX: ${createSig}`);
   console.log(`Solscan: ${solscanAccount(marketPda)}`);
 
   await sleep(2000);
@@ -113,12 +110,13 @@ async function createAndBuyYes(client, marketPubkey, name, endTs, liquidityUsdc 
   const before = marketState(m);
   console.log(`Initial YES price: ${(before.price * 100).toFixed(2)}%`);
 
-  // Buy YES
+  // Buy YES (exact quote, 1% slippage)
   console.log(`Buying YES with ${buyAmountUsdc} mUSDC...`);
   const amountIn = buyAmountUsdc * 1_000_000;
-  const { output } = estimateSwapOutput(before.x, before.y, before.lEff, amountIn * 0.98, "yes");
-  const minOut = Math.floor(output * 0.99);
-  
+  const q = quoteSwap(m, "usdcToYes", amountIn);
+  const minOut = minOutput(q);
+  console.log(`Quote: out=${q.out} raw, fee=${q.fee} raw, minOut=${minOut}`);
+
   const buySig = await client.send.swap(marketPubkey, "usdcToYes", amountIn, minOut);
   console.log(`Buy YES TX: ${buySig}`);
   console.log(`Solscan: ${solscanTx(buySig)}`);
@@ -133,7 +131,8 @@ async function createAndBuyYes(client, marketPubkey, name, endTs, liquidityUsdc 
     marketId,
     marketPda,
     marketPubkey: marketPubkey.toBase58(),
-    createTx: "createMarket (signature not directly returned)",
+    createTx: createSig,
+    createSolscan: solscanTx(createSig),
     buyTx: buySig,
     buySolscan: solscanTx(buySig),
     initialPrice: before.price,
@@ -150,7 +149,7 @@ async function main() {
   console.log(`Solscan: ${solscanAccount(kp.publicKey.toBase58())}\n`);
 
   await ensureSol(conn, kp.publicKey);
-  await claimFaucet(conn, kp.publicKey);
+  const faucetSig = await claimFaucet(conn, kp.publicKey);
 
   const solBal = await conn.getBalance(kp.publicKey);
   const usdcBal = await usdcBalance(conn, kp.publicKey);
@@ -164,7 +163,7 @@ async function main() {
   // Ends: 2026-12-31T23:59:00Z
   const patoshiEndTs = Math.floor(new Date("2026-12-31T23:59:00Z").getTime() / 1000);
   const patoshiName = "Will Patoshi (Satoshi) wallets move before Dec 31, 2026?";
-  
+
   // Demo Market 2: BTC close above $50,000 on Dec 8, 2026
   // Ends: 2026-12-08T23:59:00Z
   const btcEndTs = Math.floor(new Date("2026-12-08T23:59:00Z").getTime() / 1000);
@@ -173,15 +172,13 @@ async function main() {
   const results = {
     wallet: kp.publicKey.toBase58(),
     walletSolscan: solscanAccount(kp.publicKey.toBase58()),
+    faucetTx: faucetSig,
     timestamp: new Date().toISOString(),
     markets: [],
   };
 
   // Seed Market 1
-  const market1Pubkey = new PublicKey("11111111111111111111111111111111"); // placeholder
-  const m1 = await createAndBuyYes(client, market1Pubkey, patoshiName, patoshiEndTs, 50, 5);
-  // Need to get actual PDA from the create result
-  const m1Pubkey = new PublicKey(m1.marketPda);
+  const m1 = await createAndBuyYes(client, patoshiName, patoshiEndTs, 50, 5);
   results.markets.push({
     id: "patoshi",
     fullQuestion: "Will coins from Satoshi-attributed (Patoshi pattern) wallets move before Dec 31, 2026?",
@@ -194,8 +191,7 @@ async function main() {
   });
 
   // Seed Market 2
-  const m2 = await createAndBuyYes(client, market1Pubkey, btcName, btcEndTs, 50, 5);
-  const m2Pubkey = new PublicKey(m2.marketPda);
+  const m2 = await createAndBuyYes(client, btcName, btcEndTs, 50, 5);
   results.markets.push({
     id: "btc50k",
     fullQuestion: "Will BTC close above $50,000 on Dec 8, 2026?",
@@ -216,6 +212,7 @@ async function main() {
     console.log(`   On-chain: ${m.onChainName}`);
     console.log(`   PDA: ${m.marketPda}`);
     console.log(`   Market ID: ${m.marketId}`);
+    console.log(`   Create TX: ${m.createTx}`);
     console.log(`   Buy TX: ${m.buyTx}`);
     console.log(`   Solscan: ${m.marketSolscan}`);
   });

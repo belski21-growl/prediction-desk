@@ -19,7 +19,7 @@ Then open http://localhost:5173 in your browser.
 
 1. Open the app - a burner wallet is automatically created and stored in your browser's localStorage
 2. Click "Claim Faucet" in the header - this calls the pm-AMM faucet API
-3. You receive 1,000 mUSDC + 0.2 devnet SOL (once per wallet per hour)
+3. You receive 1,000 mUSDC (once per wallet per hour). The faucet also drips 0.2 devnet SOL when its SOL reserve has funds; if the drip returns 0 SOL, get devnet SOL at https://faucet.solana.com (paste your wallet address) before creating markets or trading.
 4. Your SOL and mUSDC balances display in the header with a Solscan devnet link
 
 ## How pm-AMM is Used
@@ -60,11 +60,9 @@ Two featured markets are seeded for demonstration:
 
 Both markets are seeded with 50 mUSDC liquidity at 50% initial price, with a 5 mUSDC YES purchase each.
 
-## Screenshot Placeholder
+## Screenshot
 
-![Prediction Desk Screenshot](docs/screenshot.png)
-
-*Add a screenshot of the running app here.*
+*Add a screenshot of the running app under `docs/screenshot.png`.*
 
 ## Development
 

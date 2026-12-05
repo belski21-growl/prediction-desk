@@ -37,3 +37,8 @@ demo-markets.json
 
 # TypeScript
 *.tsbuildinfo
+
+# Coordinator + build artifacts (kept on disk only)
+coordinator-log.md
+vite.config.js
+vite.config.d.ts

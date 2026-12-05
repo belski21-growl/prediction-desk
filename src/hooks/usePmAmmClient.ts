@@ -17,7 +17,7 @@ interface UsePmAmmClientReturn {
   refreshBalances: () => Promise<void>;
   claimFaucet: () => Promise<string | null>;
   createMarket: (name: string, durationSecs: number, initialPriceBps: number, depositUsdc: number) => Promise<{ marketId: number; marketPda: string } | null>;
-  swap: (marketPda: string, direction: SwapDirection, amountIn: number) => Promise<string | null>;
+  swap: (marketPda: string, direction: SwapDirection, amountIn: number, minOut?: number) => Promise<string | null>;
   resolveMarket: (marketPda: string, winningSide: 'yes' | 'no') => Promise<string | null>;
   claimWinnings: (marketPda: string) => Promise<string | null>;
   fetchMarket: (marketPda: string) => Promise<MarketAccount | null>;
@@ -140,13 +140,14 @@ export function usePmAmmClient(): UsePmAmmClientReturn {
   const swap = useCallback(async (
     marketPda: string,
     direction: SwapDirection,
-    amountIn: number
+    amountIn: number,
+    minOut = 0
   ) => {
     if (!client) return null;
     try {
       setError(null);
       const market = new PublicKey(marketPda);
-      const sig = await client.send.swap(market, direction, amountIn, 0);
+      const sig = await client.send.swap(market, direction, amountIn, minOut);
       await refreshBalances();
       return sig;
     } catch (e) {
@@ -199,7 +200,7 @@ export function usePmAmmClient(): UsePmAmmClientReturn {
     if (!client) return [];
     try {
       const allMarkets = await client.program.account.market.all();
-      const pdas = allMarkets.map((m) => m.publicKey);
+      const pdas = allMarkets.map((m: { publicKey: PublicKey }) => m.publicKey);
       return await fetchMarkets(client, pdas);
     } catch {
       return [];

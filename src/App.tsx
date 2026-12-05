@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { PublicKey } from '@solana/web3.js';
 import { Header } from './components/Header';
 import { MarketList } from './components/MarketList';
 import { CreateMarketForm } from './components/CreateMarketForm';
@@ -19,7 +20,7 @@ function AppContent() {
     state: MarketState;
     featuredData?: FeaturedMarket;
   } | null>(null);
-  const [marketsMap, setMarketsMap] = useState<Map<string, { market: MarketAccount; state: MarketState }>>(new Map());
+  const [marketsMap, setMarketsMap] = useState<Map<string, { market: MarketAccount; state: MarketState; marketPda: string }>>(new Map());
   const [lastFetch, setLastFetch] = useState(0);
   const [initialLoad, setInitialLoad] = useState(true);
 
@@ -30,16 +31,16 @@ function AppContent() {
       
       // Get PDAs from the client's all() call
       const allMarkets = await client.program.account.market.all();
-      const pdaMap = new Map(allMarkets.map((m) => [m.account.name.toString(), m.publicKey.toBase58()]));
+      const pdaMap = new Map<string, string>(allMarkets.map((m: { account: MarketAccount; publicKey: PublicKey }) => [m.account.name.toString(), m.publicKey.toBase58()]));
 
-      const newMap = new Map<string, { market: MarketAccount; state: MarketState }>();
+      const newMap = new Map<string, { market: MarketAccount; state: MarketState; marketPda: string }>();
       
       results
         .filter((m): m is MarketAccount => m !== null)
         .forEach((m) => {
           const state = getMarketState(m);
           const marketPda = pdaMap.get(m.name.toString()) || '';
-          newMap.set(m.name.toString(), { market: m, state });
+          newMap.set(m.name.toString(), { market: m, state, marketPda });
         });
 
       setMarketsMap(newMap);
@@ -68,7 +69,7 @@ function AppContent() {
   const handleFeaturedClick = useCallback((featuredData: FeaturedMarket) => {
     const found = marketsMap.get(featuredData.onChainName);
     if (found) {
-      setSelectedMarket({ market: found.market, marketPda: '', state: found.state, featuredData });
+      setSelectedMarket({ market: found.market, marketPda: found.marketPda, state: found.state, featuredData });
     } else {
       addToast('info', 'This featured market has not been created on-chain yet.');
     }

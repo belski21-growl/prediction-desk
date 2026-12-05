@@ -3,9 +3,7 @@ import { PublicKey } from '@solana/web3.js';
 import { usePmAmmClient } from '../hooks/usePmAmmClient';
 import { useToast } from '../hooks/useToast';
 import { MarketCard } from './MarketCard';
-import { formatTimeLeft, formatTimestamp } from '../utils/format';
 import type { MarketAccount, MarketState, FeaturedMarket } from '../types';
-import { marketState as marketStateHelper } from '../utils/pm-amm-helpers';
 import { FEATURED_MARKETS } from '../types';
 
 interface MarketWithMeta {
@@ -29,15 +27,14 @@ export function MarketList({ onMarketClick }: { onMarketClick: (market: MarketAc
     setLoading(true);
     try {
       const results = await fetchAllMarkets();
-      const now = Math.floor(Date.now() / 1000);
       
       // Get PDAs from the client's all() call
       const allMarkets = await client.program.account.market.all();
-      const pdaMap = new Map(allMarkets.map((m) => [m.account.name.toString(), m.publicKey.toBase58()]));
+      const pdaMap = new Map<string, string>(allMarkets.map((m: { account: MarketAccount; publicKey: PublicKey }) => [m.account.name.toString(), m.publicKey.toBase58()]));
 
       const processed: MarketWithMeta[] = results
         .filter((m): m is MarketAccount => m !== null)
-        .map((m) => {
+        .map((m: MarketAccount) => {
           const state = getMarketState(m);
           const marketPda = pdaMap.get(m.name.toString()) || '';
           

@@ -4,7 +4,6 @@ import { useToast } from '../hooks/useToast';
 import { formatUsdc, formatUsdcPrecise, formatPercent } from '../utils/format';
 import { getPosition, calculatePnl, updatePositionAfterBuyYes, updatePositionAfterBuyNo, updatePositionAfterSellYes, updatePositionAfterSellNo } from '../utils/positions';
 import type { MarketAccount, MarketState, SwapDirection, SwapQuote } from '../types';
-import { minOutput as minOutputHelper } from '../utils/pm-amm-helpers';
 
 interface TradePanelProps {
   market: MarketAccount;
@@ -436,7 +435,7 @@ export function TradePanel({ market, marketPda, marketState, isCreator, onResolv
             disabled={swapLoading !== null}
             style={{ width: '100%' }}
           >
-            {swapLoading === 'claim' ? 'Claiming...' : 'Claim Winnings'}
+            Claim Winnings
           </button>
         </div>
       )}

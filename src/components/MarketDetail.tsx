@@ -1,6 +1,5 @@
 import React from 'react';
 import { useState, useEffect, useCallback } from 'react';
-import { PublicKey, Keypair } from '@solana/web3.js';
 import { usePmAmmClient } from '../hooks/usePmAmmClient';
 import { useToast } from '../hooks/useToast';
 import { TradePanel } from './TradePanel';
@@ -21,7 +20,7 @@ export function MarketDetail({ market, marketPda, marketState: initialMarketStat
   const { addToast } = useToast();
   const [marketState, setMarketState] = useState<MarketState>(initialMarketState);
 
-  const isCreator = wallet && market.authority.toBase58() === wallet.publicKey;
+  const isCreator = !!wallet && market.authority.toBase58() === wallet.publicKey;
 
   const refreshMarket = useCallback(async () => {
     if (!client) return;

@@ -1,7 +1,10 @@
 /**
  * E2E test for Prediction Desk on devnet.
- * Runs full cycle: faucet -> create market -> buy YES -> sell YES -> wait -> resolve -> claim.
- * Uses burner wallet from devnet-wallet.json.
+ * Full cycle: faucet -> create market -> buy YES -> sell half of YES ->
+ * wait until endTs -> resolve YES -> claim winnings.
+ * Uses burner wallet from devnet-wallet.json. Devnet only, test money only.
+ * NOTE: with the 3600s test-market duration this run takes about 1 hour
+ * (it waits for endTs so resolve + claim can run on-chain). Run detached.
  */
 
 const fs = require("fs");
@@ -9,10 +12,9 @@ const { Connection, Keypair, PublicKey, LAMPORTS_PER_SOL } = require("@solana/we
 const { AnchorProvider, Wallet } = require("@anchor-lang/core");
 const { getAssociatedTokenAddressSync } = require("@solana/spl-token");
 const { PmAmmClient } = require("@pm-amm/sdk");
-const { i80f48ToNumber, priceFromReserves, estimateSwapOutput } = require("@pm-amm/sdk/math");
+const { marketState, quoteSwap, minOutput } = require("./pm-amm-quote.cjs");
 
 const RPC = "https://api.devnet.solana.com";
-const APP = "https://pm-amm-devnet.vercel.app";
 const FAUCET_URL = "https://pm-amm-devnet.vercel.app/api/faucet";
 const PROGRAM_ID = new PublicKey("GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y");
 const USDC_MINT = new PublicKey("3WQ8hCqTNwjrh8WzE2XyoZoUrd1miPcwWfMkmFPUMEWZ");
@@ -29,13 +31,13 @@ function loadOrCreateWallet() {
   }
   const kp = Keypair.generate();
   fs.writeFileSync(WALLET_FILE, JSON.stringify(Array.from(kp.secretKey)));
-  console.log(`Created new wallet: ${WALLET_FILE} (devnet only — never reuse on mainnet)`);
+  console.log(`Created new wallet: ${WALLET_FILE} (devnet only - never reuse on mainnet)`);
   return kp;
 }
 
 async function ensureSol(conn, pubkey) {
   const bal = await conn.getBalance(pubkey);
-  if (bal >= 0.05 * LAMPORTS_PER_SOL) return bal;
+  if (bal >= 0.2 * LAMPORTS_PER_SOL) return bal;
   console.log("Requesting devnet SOL airdrop...");
   try {
     const sig = await conn.requestAirdrop(pubkey, 1 * LAMPORTS_PER_SOL);
@@ -44,7 +46,8 @@ async function ensureSol(conn, pubkey) {
   } catch (e) {
     console.error(
       `Airdrop refused: ${e.message.split("\n")[0]}.\n` +
-      `Get SOL from https://faucet.solana.com or ask organizers.`
+      `Get SOL from https://faucet.solana.com (paste the wallet address) ` +
+      `or wait for the pm-AMM faucet SOL reserve to refill, then re-run.`
     );
     process.exit(1);
   }
@@ -75,25 +78,11 @@ async function claimFaucet(conn, owner) {
   const body = await res.json();
   if (!res.ok) {
     console.error(`Faucet ${res.status}: ${body.error}`);
-    // Don't exit, maybe we have enough from before
     return null;
   }
   await conn.confirmTransaction(body.signature, "confirmed");
   console.log(`Faucet success: ${body.signature} (${body.amount} mUSDC${body.sol ? ` + ${body.sol} SOL` : ""})`);
   return body.signature;
-}
-
-function marketState(m, now = Math.floor(Date.now() / 1000)) {
-  const endTs = m.endTs.toNumber();
-  const lZero = i80f48ToNumber(m.lZero);
-  const lEff = lZero * Math.sqrt(Math.max(endTs - now, 1));
-  const lLast = lZero * Math.sqrt(Math.max(endTs - m.lastAccrualTs.toNumber(), 1));
-  const scale = lLast > 0 ? lEff / lLast : 0;
-  const x = i80f48ToNumber(m.reserveYes) * scale;
-  const y = i80f48ToNumber(m.reserveNo) * scale;
-  const winner = m.winningSide === 1 ? "yes" : m.winningSide === 2 ? "no" : null;
-  const price = winner ? (winner === "yes" ? 1 : 0) : lEff > 0 ? priceFromReserves(x, y, lEff) : 0.5;
-  return { x, y, lEff, price, endTs, winner, resolved: m.resolved };
 }
 
 function solscanTx(sig) {
@@ -127,7 +116,7 @@ async function main() {
   console.log(`Creating market: "${testMarketName}"`);
   console.log("Duration: 3600s (1 hour), Initial price: 50%, Liquidity: 50 mUSDC");
 
-  const { marketId, marketPda } = await client.send.createMarket({
+  const { marketId, marketPda, signature: createSig } = await client.send.createMarket({
     name: testMarketName,
     durationSecs: 3600,
     initialPriceBps: 5000,
@@ -136,10 +125,9 @@ async function main() {
   const marketPubkey = new PublicKey(marketPda);
   console.log(`Market created: ${marketPda}`);
   console.log(`Market ID: ${marketId}`);
-  console.log(`Solscan: ${solscanAccount(marketPda)}`);
-  console.log(`TX: (createMarket tx signature not returned by SDK directly)\n`);
+  console.log(`Create TX: ${createSig}`);
+  console.log(`Solscan: ${solscanAccount(marketPda)}\n`);
 
-  // Wait a moment for market to be ready
   await sleep(2000);
 
   let m = await client.fetchMarket(marketPubkey);
@@ -147,14 +135,14 @@ async function main() {
   console.log(`Initial YES price: ${(before.price * 100).toFixed(2)}%`);
   console.log(`Reserves: YES=${before.x.toFixed(0)}, NO=${before.y.toFixed(0)}, L_eff=${before.lEff.toFixed(0)}`);
 
-  // Buy YES with 5 mUSDC
+  // Buy YES with 5 mUSDC (exact quote, 1% slippage)
   console.log("\n--- Buying YES with 5 mUSDC ---");
   const amountIn = 5_000_000; // 5 mUSDC in raw units
-  const { output } = estimateSwapOutput(before.x, before.y, before.lEff, amountIn * 0.98, "yes");
-  const minOut = Math.floor(output * 0.99);
-  console.log(`Estimated output: ${output.toFixed(0)} raw, minOut (1% slippage): ${minOut}`);
+  const buyQuote = quoteSwap(m, "usdcToYes", amountIn);
+  const buyMinOut = minOutput(buyQuote);
+  console.log(`Quote: out=${buyQuote.out} raw, fee=${buyQuote.fee} raw, minOut=${buyMinOut}`);
 
-  const buySig = await client.send.swap(marketPubkey, "usdcToYes", amountIn, minOut);
+  const buySig = await client.send.swap(marketPubkey, "usdcToYes", amountIn, buyMinOut);
   console.log(`Buy YES TX: ${buySig}`);
   console.log(`Solscan: ${solscanTx(buySig)}`);
 
@@ -169,26 +157,16 @@ async function main() {
   const yesBal = await conn.getTokenAccountBalance(yesAta);
   console.log(`YES balance: ${yesBal.value.uiAmountString}`);
 
-  // Sell part of YES back (sell 50% of holdings)
+  // Sell half of YES back (exact quote, 1% slippage)
   console.log("\n--- Selling 50% of YES tokens ---");
   const yesAmount = BigInt(yesBal.value.amount);
-  const sellAmount = yesAmount / 2n;
-  console.log(`Selling ${Number(sellAmount) / 1_000_000} YES tokens`);
+  const sellAmount = Number(yesAmount / 2n);
+  console.log(`Selling ${sellAmount / 1_000_000} YES tokens`);
+  const sellQuote = quoteSwap(m, "yesToUsdc", sellAmount);
+  const sellMinOut = minOutput(sellQuote);
+  console.log(`Quote: out=${sellQuote.out} raw, fee=${sellQuote.fee} raw, minOut=${sellMinOut}`);
 
-  const beforeSell = marketState(m);
-  const { output: sellOutput } = estimateSwapOutput(
-    beforeSell.x, beforeSell.y, beforeSell.lEff,
-    Number(sellAmount), "no" // yesToNo direction, but we want yesToUsdc
-  );
-  // Actually use yesToUsdc
-  const { output: sellOutputUsdc } = estimateSwapOutput(
-    beforeSell.x, beforeSell.y, beforeSell.lEff,
-    Number(sellAmount), "no"
-  );
-  const sellMinOut = Math.floor(sellOutputUsdc * 0.99);
-  console.log(`Estimated USDC output: ${sellOutputUsdc.toFixed(0)} raw, minOut: ${sellMinOut}`);
-
-  const sellSig = await client.send.swap(marketPubkey, "yesToUsdc", Number(sellAmount), sellMinOut);
+  const sellSig = await client.send.swap(marketPubkey, "yesToUsdc", sellAmount, sellMinOut);
   console.log(`Sell YES TX: ${sellSig}`);
   console.log(`Solscan: ${solscanTx(sellSig)}`);
 
@@ -197,59 +175,39 @@ async function main() {
   const afterSell = marketState(m);
   console.log(`YES price after sell: ${(afterSell.price * 100).toFixed(2)}%`);
 
-  // Wait for market to expire (in real test, we'd wait 1 hour)
-  // For E2E, we'll just resolve immediately since we're the creator
-  // But we need to wait for endTs. Let's check endTs.
+  // Wait until endTs so the market can be resolved on-chain
   const endTs = m.endTs.toNumber();
-  const now = Math.floor(Date.now() / 1000);
-  const waitTime = endTs - now;
-  
   console.log(`\nMarket ends at: ${new Date(endTs * 1000).toISOString()}`);
-  console.log(`Current time: ${new Date(now * 1000).toISOString()}`);
-  console.log(`Time until expiry: ${waitTime} seconds`);
-
-  if (waitTime > 0 && waitTime < 120) {
-    console.log(`Waiting ${waitTime}s for market to expire...`);
-    await sleep(waitTime * 1000 + 1000);
-  } else if (waitTime > 120) {
-    console.log("Market has long duration, resolving immediately as creator (requires endTs passed)");
-    console.log("Note: On-chain resolve will fail until endTs passes.");
+  while (true) {
+    const now = Math.floor(Date.now() / 1000);
+    const left = endTs - now;
+    if (left <= 0) break;
+    console.log(`Waiting for expiry: ${left}s left...`);
+    await sleep(Math.min(left, 60) * 1000);
   }
+  console.log("Market expired, resolving as YES...");
 
-  // Try to resolve (will fail if endTs not passed)
+  // Resolve as YES (we are the creator/authority)
   console.log("\n--- Resolving market as YES ---");
-  try {
-    const resolveSig = await client.send.resolveMarket(marketPubkey, "yes");
-    console.log(`Resolve TX: ${resolveSig}`);
-    console.log(`Solscan: ${solscanTx(resolveSig)}`);
-    
-    await sleep(2000);
-    m = await client.fetchMarket(marketPubkey);
-    console.log(`Market resolved: winningSide=${m.winningSide}, resolved=${m.resolved}`);
-  } catch (e) {
-    console.log(`Resolve failed (expected if endTs not passed): ${e.message}`);
-  }
+  const resolveSig = await client.send.resolveMarket(marketPubkey, "yes");
+  console.log(`Resolve TX: ${resolveSig}`);
+  console.log(`Solscan: ${solscanTx(resolveSig)}`);
 
-  // Claim winnings if resolved
+  await sleep(2000);
   m = await client.fetchMarket(marketPubkey);
-  if (m.resolved && m.winningSide === 1) {
-    console.log("\n--- Claiming winnings ---");
-    try {
-      const claimSig = await client.send.claimWinnings(marketPubkey);
-      console.log(`Claim TX: ${claimSig}`);
-      console.log(`Solscan: ${solscanTx(claimSig)}`);
-      
-      await sleep(1000);
-      const finalUsdc = await usdcBalance(conn, kp.publicKey);
-      console.log(`Final mUSDC balance: ${finalUsdc}`);
-    } catch (e) {
-      console.log(`Claim failed: ${e.message}`);
-    }
-  } else {
-    console.log("\nMarket not resolved or not YES winner, skipping claim");
-  }
+  console.log(`Market resolved: winningSide=${m.winningSide}, resolved=${m.resolved}`);
+  if (!m.resolved || m.winningSide !== 1) throw new Error("resolve did not stick");
 
-  // Write results
+  // Claim winnings (1 mUSDC per winning YES token left)
+  console.log("\n--- Claiming winnings ---");
+  const claimSig = await client.send.claimWinnings(marketPubkey);
+  console.log(`Claim TX: ${claimSig}`);
+  console.log(`Solscan: ${solscanTx(claimSig)}`);
+
+  await sleep(2000);
+  const finalUsdc = await usdcBalance(conn, kp.publicKey);
+  console.log(`Final mUSDC balance: ${finalUsdc}`);
+
   const results = {
     wallet: kp.publicKey.toBase58(),
     walletSolscan: solscanAccount(kp.publicKey.toBase58()),
@@ -260,10 +218,17 @@ async function main() {
       marketPda,
       solscan: solscanAccount(marketPda),
     },
+    createTx: createSig,
+    createSolscan: solscanTx(createSig),
     buyTx: buySig,
     buySolscan: solscanTx(buySig),
     sellTx: sellSig,
     sellSolscan: solscanTx(sellSig),
+    resolveTx: resolveSig,
+    resolveSolscan: solscanTx(resolveSig),
+    claimTx: claimSig,
+    claimSolscan: solscanTx(claimSig),
+    finalUsdc,
     timestamp: new Date().toISOString(),
   };
 

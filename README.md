@@ -4,7 +4,9 @@ A Solana prediction-market MVP built on PREDICT pm-AMM (devnet only). Trade bina
 
 ## Live Demo
 
-Open `index.html` after running `npm run dev` or deploy to any static host.
+https://belski21-growl.github.io/prediction-desk/
+
+Static build on GitHub Pages (Solana devnet, test money only). Or run locally with `npm run dev` and open http://localhost:5173.
 
 ## Setup
 

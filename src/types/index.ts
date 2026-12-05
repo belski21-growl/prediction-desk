@@ -4,7 +4,11 @@ import type { BN } from '@anchor-lang/core';
 
 export interface MarketAccount {
   marketId: BN;
+  // Decoded UTF-8 string. Raw Anchor accounts carry `number[]` here; the
+  // fetch boundary (normalizeMarket in pm-amm-helpers) decodes it, so every
+  // consumer below that sees a real string. Never call .toString() on it.
   name: string;
+  startTs: BN;
   endTs: BN;
   lastAccrualTs: BN;
   reserveYes: BN;
@@ -13,7 +17,10 @@ export interface MarketAccount {
   winningSide: number;
   resolved: boolean;
   authority: PublicKey;
-  depositUsdc: BN;
+  // NOTE: no `depositUsdc` field exists on the on-chain account (verified
+  // against the SDK's MarketAccount type + a live devnet fetch 5 Des 2026);
+  // the old field here read `undefined` and rendered "Initial Liquidity NaN".
+  // Use initialLiquidity() in pm-amm-helpers instead.
   initialPriceBps: number;
   // Additional fields from the SDK
   lpMint: PublicKey;

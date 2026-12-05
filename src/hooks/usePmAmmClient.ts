@@ -5,7 +5,7 @@ import { PmAmmClient as SdkPmAmmClient } from '@pm-amm/sdk';
 import { getAssociatedTokenAddressSync } from '@solana/spl-token';
 import type { WalletData, MarketState, SwapQuote, SwapDirection, MarketAccount, PmAmmClient } from '../types';
 import { PROGRAM_ID, USDC_MINT, RPC_URL } from '../types';
-import { marketState as marketStateHelper, quoteSwap, minOutput, fetchMarkets } from '../utils/pm-amm-helpers';
+import { marketState as marketStateHelper, quoteSwap, minOutput, fetchMarkets, normalizeMarket } from '../utils/pm-amm-helpers';
 
 interface UsePmAmmClientReturn {
   client: PmAmmClient | null;
@@ -190,7 +190,8 @@ export function usePmAmmClient(): UsePmAmmClientReturn {
     if (!client) return null;
     try {
       const market = new PublicKey(marketPda);
-      return await client.fetchMarket(market);
+      const account = await client.fetchMarket(market);
+      return account ? normalizeMarket(account) : null;
     } catch {
       return null;
     }

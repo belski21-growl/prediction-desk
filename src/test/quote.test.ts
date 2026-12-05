@@ -135,6 +135,66 @@ describe('quoteSwap helper', () => {
   });
 });
 
+describe('avgPrice semantics (buy = USDC per token, sell = USDC per token)', () => {
+  const now = Math.floor(Date.now() / 1000);
+
+  // Realistic mock: reserves + lZero as I80F48 bits (value * 2^48), like the
+  // on-chain account. L0 = 2,000,000, duration 3600s, 50/50 seed.
+  // Reserves MUST lie on the curve (x = y = L_eff * phi(0) at u = 0 with
+  // lastAccrualTs = now so the accrual rescale is 1); inconsistent
+  // reserves make sells overpay (avgPrice > 1) even with correct math.
+  function realisticMarket() {
+    const scale = 1n << 48n;
+    const lEff = 2_000_000 * Math.sqrt(3600); // 120,000,000
+    const reserve = BigInt(Math.floor(lEff * 0.3989422804014327)); // L*phi(0)
+    return {
+      marketId: 1,
+      name: 'Test Market',
+      endTs: new MockBN(now + 3600),
+      lastAccrualTs: new MockBN(now),
+      reserveYes: reserve * scale,
+      reserveNo: reserve * scale,
+      lZero: 2_000_000n * scale,
+      winningSide: 0,
+      resolved: false,
+      authority: '11111111111111111111111111111111',
+      initialPriceBps: 5000,
+    } as any;
+  }
+
+  it('buy YES avgPrice is USDC paid per YES token (amountIn / out)', () => {
+    const market = realisticMarket();
+    const amountIn = 5_000_000; // 5 mUSDC
+    const quote = quoteSwap(market, 'usdcToYes', amountIn, now);
+
+    expect(quote.out).toBeGreaterThan(amountIn); // ~2x at 50%
+    expect(quote.avgPrice).toBeCloseTo(amountIn / quote.out, 10);
+    expect(quote.avgPrice).toBeGreaterThan(0);
+    expect(quote.avgPrice).toBeLessThan(1); // NOT 179.97% (the old inverted value)
+  });
+
+  it('buy NO avgPrice is USDC paid per NO token', () => {
+    const market = realisticMarket();
+    const amountIn = 5_000_000;
+    const quote = quoteSwap(market, 'usdcToNo', amountIn, now);
+
+    expect(quote.out).toBeGreaterThan(amountIn);
+    expect(quote.avgPrice).toBeCloseTo(amountIn / quote.out, 10);
+    expect(quote.avgPrice).toBeLessThan(1);
+  });
+
+  it('sell YES avgPrice is USDC received per YES token (out / amountIn)', () => {
+    const market = realisticMarket();
+    const amountIn = 2_500_000; // 2.5 YES tokens
+    const quote = quoteSwap(market, 'yesToUsdc', amountIn, now);
+
+    expect(quote.out).toBeGreaterThan(0);
+    expect(quote.avgPrice).toBeCloseTo(quote.out / amountIn, 10);
+    expect(quote.avgPrice).toBeGreaterThan(0);
+    expect(quote.avgPrice).toBeLessThan(1);
+  });
+});
+
 describe('minOutput helper', () => {
   it('applies 1% slippage by default', () => {
     const quote = { out: 1_000_000, fee: 200_000, avgPrice: 0.5 };

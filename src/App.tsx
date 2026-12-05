@@ -10,6 +10,7 @@ import { useToast } from './hooks/useToast';
 import { ToastProvider } from './hooks/useToast';
 import type { MarketAccount, MarketState, FeaturedMarket } from './types';
 import { FEATURED_MARKETS } from './types';
+import { decodeMarketName } from './utils/pm-amm-helpers';
 
 function AppContent() {
   const { client, fetchAllMarkets, getMarketState, wallet } = usePmAmmClient();
@@ -29,9 +30,10 @@ function AppContent() {
     try {
       const results = await fetchAllMarkets();
       
-      // Get PDAs from the client's all() call
+      // Get PDAs from the client's all() call (raw Anchor accounts: name is
+      // a byte array, decode it before using it as a map key).
       const allMarkets = await client.program.account.market.all();
-      const pdaMap = new Map<string, string>(allMarkets.map((m: { account: MarketAccount; publicKey: PublicKey }) => [m.account.name.toString(), m.publicKey.toBase58()]));
+      const pdaMap = new Map<string, string>(allMarkets.map((m: { account: MarketAccount; publicKey: PublicKey }) => [decodeMarketName(m.account.name), m.publicKey.toBase58()]));
 
       const newMap = new Map<string, { market: MarketAccount; state: MarketState; marketPda: string }>();
       
@@ -39,8 +41,8 @@ function AppContent() {
         .filter((m): m is MarketAccount => m !== null)
         .forEach((m) => {
           const state = getMarketState(m);
-          const marketPda = pdaMap.get(m.name.toString()) || '';
-          newMap.set(m.name.toString(), { market: m, state, marketPda });
+          const marketPda = pdaMap.get(m.name) || '';
+          newMap.set(m.name, { market: m, state, marketPda });
         });
 
       setMarketsMap(newMap);

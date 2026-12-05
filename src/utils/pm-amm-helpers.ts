@@ -15,6 +15,7 @@
 import type { PublicKey } from '@solana/web3.js';
 import type { MarketAccount, PmAmmClient, SwapDirection } from '../types';
 import { capitalPhi, i80f48ToNumber, phi } from '@pm-amm/sdk/math';
+import { decodeName } from '@pm-amm/sdk';
 
 const FEE_BPS = 200; // 2% on the USDC leg; YES<->NO is free
 const Z_CLAMP = 5.9; // the program clamps the sell-side z to ±5.9
@@ -108,7 +109,13 @@ export interface SwapQuote {
   out: number;
   /** Fee charged on the USDC leg, raw units. */
   fee: number;
-  /** out / amountIn. */
+  /**
+   * Average execution price, in units of the INPUT asset per unit received:
+   * mUSDC per YES/NO token for usdcToYes/usdcToNo, mUSDC per token sold for
+   * yesToUsdc/noToUsdc, tokens out per token in for YES<->NO swaps.
+   * (Previously out / amountIn for every direction, which showed 179.97%
+   * for a 53% YES buy; the correct figure there is ~55.56%.)
+   */
   avgPrice: number;
 }
 
@@ -130,7 +137,13 @@ export function quoteSwap(
   const gross = Math.max(Math.floor(curveOut(s, direction, amountIn - feeIn)), 0);
   const feeOut = usdcOut ? Math.floor((gross * FEE_BPS) / 10_000) : 0;
   const out = gross - feeOut;
-  return { out, fee: feeIn + feeOut, avgPrice: amountIn > 0 ? out / amountIn : 0 };
+  // Average price per unit received, in input-asset units: for a USDC buy
+  // that is USDC paid per token (amountIn / out); for a sell or a
+  // token-for-token swap it is out / amountIn. out / amountIn for a buy
+  // inverts the price (1.80 shown as 179.97% instead of ~55.56%).
+  const avgPrice =
+    amountIn > 0 && out > 0 ? (usdcIn ? amountIn / out : out / amountIn) : 0;
+  return { out, fee: feeIn + feeOut, avgPrice };
 }
 
 /** `minOutput` for a swap with `slippageBps` tolerance (default 1%). */
@@ -138,9 +151,59 @@ export function minOutput(q: SwapQuote, slippageBps = 100): number {
   return Math.floor((q.out * (10_000 - slippageBps)) / 10_000);
 }
 
+// ---- market names: Anchor decodes `name` as a byte array, not a string ----
+
+/**
+ * Decode an on-chain market name to a plain string. Anchor returns the
+ * `name` field as `number[]` (UTF-8 bytes, NUL-padded to 64); calling
+ * `.toString()` on that array yields "87,105,108,..." (byte-soup), which
+ * never matches the featured-market lookup and renders as garbage.
+ * Strings pass through unchanged; anything else stringifies defensively.
+ */
+export function decodeMarketName(name: unknown): string {
+  if (typeof name === 'string') return name;
+  if (Array.isArray(name)) return decodeName(name as number[]);
+  if (name instanceof Uint8Array) return decodeName(Array.from(name));
+  return String(name ?? '');
+}
+
+/**
+ * Normalize one decoded market account so `name` is a real string.
+ * Call at the fetch boundary; every consumer below it can trust the type.
+ */
+export function normalizeMarket(m: MarketAccount): MarketAccount {
+  return { ...m, name: decodeMarketName((m as unknown as { name: unknown }).name) };
+}
+
+/** Normalize a batch of fetched accounts (nulls pass through). */
+export function normalizeMarkets(
+  list: (MarketAccount | null)[],
+): (MarketAccount | null)[] {
+  return list.map((m) => (m === null ? null : normalizeMarket(m)));
+}
+
+/**
+ * Initial depth (x0 + y0, raw 6-dp units) at market creation, derived from
+ * the on-chain fields that DO exist: L0, the market duration and the seed
+ * price. The account stores no initial-deposit field (there is no
+ * `depositUsdc` on-chain; reading it yields undefined -> NaN), so the
+ * creation-time reserves are reconstructed from the curve instead:
+ * L_creation = lZero * sqrt(endTs - startTs), u0 = Phi^-1(seed price),
+ * x0 = L*(base(u0)-u0), y0 = L*base(u0). Same units as marketState x + y.
+ */
+export function initialLiquidity(m: MarketAccount): number {
+  const lZero = i80f48ToNumber(m.lZero);
+  const duration = Math.max(m.endTs.toNumber() - m.startTs.toNumber(), 1);
+  const L = lZero * Math.sqrt(duration);
+  const p0 = m.initialPriceBps > 0 ? m.initialPriceBps / 10_000 : 0.5;
+  const u0 = solveU(capitalPhi, p0, true);
+  return L * (2 * base(u0) - u0);
+}
+
 /**
  * Read many markets in ONE RPC call (the public devnet RPC rate-limits hard).
- * Returns null for addresses that aren't markets.
+ * Returns null for addresses that aren't markets. Names are decoded here,
+ * so callers always see plain strings.
  */
 export async function fetchMarkets(
   client: PmAmmClient,
@@ -150,5 +213,5 @@ export async function fetchMarkets(
   const ns = client.program.account as unknown as {
     market: { fetchMultiple(a: PublicKey[]): Promise<(MarketAccount | null)[]> };
   };
-  return ns.market.fetchMultiple(pdas);
+  return normalizeMarkets(await ns.market.fetchMultiple(pdas));
 }

@@ -20,7 +20,7 @@ export function MarketCard({ market, marketPda, marketState, isFeatured, feature
     return '';
   }, [marketState.expired, marketState.secondsLeft]);
 
-  const onChainName = featuredData?.onChainName || truncateToBytes(market.name.toString(), 64);
+  const onChainName = featuredData?.onChainName || truncateToBytes(market.name, 64);
 
   return (
     <article

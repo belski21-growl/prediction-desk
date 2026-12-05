@@ -5,7 +5,7 @@ import { useToast } from '../hooks/useToast';
 import { TradePanel } from './TradePanel';
 import { formatPercent, formatUsdc, formatTimeLeft, formatTimestamp, shortenAddress } from '../utils/format';
 import type { MarketAccount, MarketState, FeaturedMarket } from '../types';
-import { marketState as marketStateHelper } from '../utils/pm-amm-helpers';
+import { marketState as marketStateHelper, initialLiquidity } from '../utils/pm-amm-helpers';
 
 interface MarketDetailProps {
   market: MarketAccount;
@@ -77,7 +77,7 @@ export function MarketDetail({ market, marketPda, marketState: initialMarketStat
   const liquidity = marketState.x + marketState.y;
   const timeLeftClass = marketState.expired ? 'expired' : marketState.secondsLeft < 3600 ? 'expiring' : '';
 
-  const onChainName = featuredData?.onChainName || market.name.toString();
+  const onChainName = featuredData?.onChainName || market.name;
 
   const statusColor = marketState.resolved 
     ? (marketState.winner === 'yes' ? 'var(--yes)' : 'var(--no)')
@@ -102,7 +102,7 @@ export function MarketDetail({ market, marketPda, marketState: initialMarketStat
     <div className="modal-overlay" onClick={onClose} role="dialog" aria-modal="true" aria-labelledby="market-detail-title">
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 16 }}>
-          <div>
+          <div style={{ minWidth: 0 }}>
             <h2 id="market-detail-title" className="modal-title">{onChainName}</h2>
             {featuredData && (
               <div style={{ marginTop: 8, padding: 12, background: 'var(--bg)', borderRadius: 'var(--radius)', border: '1px solid var(--border)' }}>
@@ -162,7 +162,7 @@ export function MarketDetail({ market, marketPda, marketState: initialMarketStat
             </div>
             <div className="meta-row">
               <span className="meta-label">Initial Liquidity</span>
-              <span className="meta-value">{Number(market.depositUsdc) / 1_000_000} mUSDC</span>
+              <span className="meta-value">{formatUsdc(initialLiquidity(market))} mUSDC</span>
             </div>
           </div>
 

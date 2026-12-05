@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { marketState } from '../utils/pm-amm-helpers';
+import { marketState, decodeMarketName, normalizeMarket, initialLiquidity } from '../utils/pm-amm-helpers';
 
 // Simple mock BN class
 class MockBN {
@@ -10,6 +10,7 @@ class MockBN {
 // Mock MarketAccount for testing
 function createMockMarket(overrides: Partial<{
   endTs: number;
+  startTs: number;
   lastAccrualTs: number;
   reserveYes: bigint;
   reserveNo: bigint;
@@ -17,7 +18,7 @@ function createMockMarket(overrides: Partial<{
   winningSide: number;
   resolved: boolean;
   marketId: number;
-  name: string;
+  name: string | number[];
   authority: string;
   depositUsdc: bigint;
   initialPriceBps: number;
@@ -32,6 +33,7 @@ function createMockMarket(overrides: Partial<{
   return {
     marketId: overrides.marketId || 1,
     name: overrides.name || 'Test Market',
+    startTs: new MockBN(overrides.startTs ?? endTs - 3600),
     endTs: new MockBN(endTs),
     lastAccrualTs: new MockBN(lastAccrualTs),
     reserveYes,
@@ -219,5 +221,61 @@ describe('6-decimal formatting', () => {
     expect(Math.floor(5 * 1_000_000)).toBe(5_000_000);
     expect(Math.floor(1.5 * 1_000_000)).toBe(1_500_000);
     expect(Math.floor(0.123456 * 1_000_000)).toBe(123_456);
+  });
+});
+
+describe('decodeMarketName / normalizeMarket (Bug 1)', () => {
+  it('decodes an Anchor byte-array name to a plain string', () => {
+    const bytes = Array.from(new TextEncoder().encode('Will Patoshi (Satoshi) wallets move before Dec 31, 2026?'));
+    expect(decodeMarketName(bytes)).toBe('Will Patoshi (Satoshi) wallets move before Dec 31, 2026?');
+  });
+
+  it('strips NUL padding from the 64-byte on-chain name', () => {
+    const bytes = [...new TextEncoder().encode('ABC'), ...new Array(61).fill(0)];
+    expect(decodeMarketName(bytes)).toBe('ABC');
+  });
+
+  it('passes an already-decoded string through unchanged', () => {
+    expect(decodeMarketName('Will BTC close above $50,000 on Dec 8, 2026?')).toBe(
+      'Will BTC close above $50,000 on Dec 8, 2026?',
+    );
+  });
+
+  it('does NOT produce byte-soup from .toString()', () => {
+    const bytes = Array.from(new TextEncoder().encode('Will Patoshi (Satoshi) wallets move before Dec 31, 2026?'));
+    const decoded = decodeMarketName(bytes);
+    expect(decoded).not.toContain('87,105,108');
+    expect(decoded).not.toMatch(/^\d+(,\d+)+$/);
+  });
+
+  it('normalizeMarket decodes the name and keeps the other fields', () => {
+    const bytes = Array.from(new TextEncoder().encode('Will Patoshi (Satoshi) wallets move before Dec 31, 2026?'));
+    const market = createMockMarket({ name: bytes, marketId: 62443096971335 });
+    const normalized = normalizeMarket(market);
+    expect(normalized.name).toBe('Will Patoshi (Satoshi) wallets move before Dec 31, 2026?');
+    expect(normalized.marketId).toBe(62443096971335);
+  });
+});
+
+describe('initialLiquidity (Bug 3)', () => {
+  it('reconstructs creation-time depth from lZero + duration + seed price', () => {
+    // L0 = 100,000 (I80F48 bits), duration 1,000,000s, seed 50/50:
+    // L = 100,000 * sqrt(1e6) = 1e8; x0 + y0 = 1e8 * 2 * phi(0) = 79,788,456 raw.
+    const scale = 1n << 48n;
+    const market = createMockMarket({
+      startTs: 0,
+      endTs: 1_000_000,
+      lastAccrualTs: 0,
+      lZero: 100_000n * scale,
+      initialPriceBps: 5000,
+    });
+    expect(initialLiquidity(market)).toBeCloseTo(79_788_456, -2);
+  });
+
+  it('returns a finite number (never NaN) for a normal market', () => {
+    const market = createMockMarket({});
+    const value = initialLiquidity(market);
+    expect(Number.isFinite(value)).toBe(true);
+    expect(value).toBeGreaterThan(0);
   });
 });

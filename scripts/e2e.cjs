@@ -5,14 +5,19 @@
  * Uses burner wallet from devnet-wallet.json. Devnet only, test money only.
  * NOTE: with the 3600s test-market duration this run takes about 1 hour
  * (it waits for endTs so resolve + claim can run on-chain). Run detached.
+ *
+ * Confirmation is polling-based (scripts/tx-poll.cjs): WebSocket
+ * confirmation is broken from this VM, so every send goes through
+ * instruction builders + sendRawTransaction + getSignatureStatuses polling.
  */
 
 const fs = require("fs");
 const { Connection, Keypair, PublicKey, LAMPORTS_PER_SOL } = require("@solana/web3.js");
 const { AnchorProvider, Wallet } = require("@anchor-lang/core");
 const { getAssociatedTokenAddressSync } = require("@solana/spl-token");
-const { PmAmmClient } = require("@pm-amm/sdk");
+const { PmAmmClient, CU, PROTOCOL_DAO, randomU48 } = require("@pm-amm/sdk");
 const { marketState, quoteSwap, minOutput } = require("./pm-amm-quote.cjs");
+const { confirmSignature, sendAndPoll, ensureAtaIxs } = require("./tx-poll.cjs");
 
 const RPC = "https://api.devnet.solana.com";
 const FAUCET_URL = "https://pm-amm-devnet.vercel.app/api/faucet";
@@ -41,7 +46,7 @@ async function ensureSol(conn, pubkey) {
   console.log("Requesting devnet SOL airdrop...");
   try {
     const sig = await conn.requestAirdrop(pubkey, 1 * LAMPORTS_PER_SOL);
-    await conn.confirmTransaction(sig, "confirmed");
+    await confirmSignature(conn, sig);
     console.log("Airdrop confirmed");
   } catch (e) {
     console.error(
@@ -80,7 +85,7 @@ async function claimFaucet(conn, owner) {
     console.error(`Faucet ${res.status}: ${body.error}`);
     return null;
   }
-  await conn.confirmTransaction(body.signature, "confirmed");
+  await confirmSignature(conn, body.signature);
   console.log(`Faucet success: ${body.signature} (${body.amount} mUSDC${body.sol ? ` + ${body.sol} SOL` : ""})`);
   return body.signature;
 }
@@ -91,6 +96,66 @@ function solscanTx(sig) {
 
 function solscanAccount(addr) {
   return `https://solscan.io/account/${addr}?cluster=devnet`;
+}
+
+/** Mirror of SDK send.createMarket, but via ix builders + polling send. */
+async function createMarketPoll(conn, kp, client, name, durationSecs, initialPriceBps, depositUsdc) {
+  const authority = kp.publicKey;
+  const marketId = randomU48();
+  const market = client.marketPda(marketId);
+  const endTs = Math.floor(Date.now() / 1000) + durationSecs;
+  const ixs = [
+    await client.ix.initializeMarket({
+      authority,
+      marketId,
+      endTs,
+      name,
+      initialPriceBps,
+      collateralMint: USDC_MINT,
+    }),
+  ];
+  if (depositUsdc && depositUsdc > 0) {
+    const { getMint } = require("@solana/spl-token");
+    const decimals = (await getMint(conn, USDC_MINT)).decimals;
+    ixs.push(...(await ensureAtaIxs(conn, authority, authority, USDC_MINT)));
+    ixs.push(
+      await client.ix.depositLiquidity({
+        signer: authority,
+        market,
+        amount: Math.floor(depositUsdc * 10 ** decimals),
+        collateralMint: USDC_MINT,
+      })
+    );
+  }
+  const signature = await sendAndPoll(conn, kp, ixs, { computeUnits: CU.HEAVY });
+  return { marketId, marketPda: market.toBase58(), signature };
+}
+
+/** Mirror of SDK send.swap, but via ix builders + polling send. */
+async function swapPoll(conn, kp, client, market, direction, amountIn, minOut) {
+  const signer = kp.publicKey;
+  const m = await client.fetchMarket(market);
+  if (!m) throw new Error("swap: market not found");
+  const authority = m.authority;
+  const collateralMint = m.collateralMint;
+  const pre = [];
+  for (const mint of [client.yesMint(market), client.noMint(market), collateralMint]) {
+    pre.push(...(await ensureAtaIxs(conn, signer, signer, mint)));
+  }
+  pre.push(...(await ensureAtaIxs(conn, signer, PROTOCOL_DAO, collateralMint, true)));
+  if (!authority.equals(signer)) {
+    pre.push(...(await ensureAtaIxs(conn, signer, authority, collateralMint, true)));
+  }
+  const ix = await client.ix.swap({
+    signer,
+    market,
+    direction,
+    amountIn,
+    minOutput: minOut,
+    creatorAuthority: authority,
+    collateralMint,
+  });
+  return sendAndPoll(conn, kp, [...pre, ix], { computeUnits: CU.HEAVY });
 }
 
 async function main() {
@@ -116,12 +181,9 @@ async function main() {
   console.log(`Creating market: "${testMarketName}"`);
   console.log("Duration: 3600s (1 hour), Initial price: 50%, Liquidity: 50 mUSDC");
 
-  const { marketId, marketPda, signature: createSig } = await client.send.createMarket({
-    name: testMarketName,
-    durationSecs: 3600,
-    initialPriceBps: 5000,
-    depositUsdc: 50,
-  });
+  const { marketId, marketPda, signature: createSig } = await createMarketPoll(
+    conn, kp, client, testMarketName, 3600, 5000, 50
+  );
   const marketPubkey = new PublicKey(marketPda);
   console.log(`Market created: ${marketPda}`);
   console.log(`Market ID: ${marketId}`);
@@ -142,7 +204,7 @@ async function main() {
   const buyMinOut = minOutput(buyQuote);
   console.log(`Quote: out=${buyQuote.out} raw, fee=${buyQuote.fee} raw, minOut=${buyMinOut}`);
 
-  const buySig = await client.send.swap(marketPubkey, "usdcToYes", amountIn, buyMinOut);
+  const buySig = await swapPoll(conn, kp, client, marketPubkey, "usdcToYes", amountIn, buyMinOut);
   console.log(`Buy YES TX: ${buySig}`);
   console.log(`Solscan: ${solscanTx(buySig)}`);
 
@@ -166,7 +228,7 @@ async function main() {
   const sellMinOut = minOutput(sellQuote);
   console.log(`Quote: out=${sellQuote.out} raw, fee=${sellQuote.fee} raw, minOut=${sellMinOut}`);
 
-  const sellSig = await client.send.swap(marketPubkey, "yesToUsdc", sellAmount, sellMinOut);
+  const sellSig = await swapPoll(conn, kp, client, marketPubkey, "yesToUsdc", sellAmount, sellMinOut);
   console.log(`Sell YES TX: ${sellSig}`);
   console.log(`Solscan: ${solscanTx(sellSig)}`);
 
@@ -189,7 +251,8 @@ async function main() {
 
   // Resolve as YES (we are the creator/authority)
   console.log("\n--- Resolving market as YES ---");
-  const resolveSig = await client.send.resolveMarket(marketPubkey, "yes");
+  const resolveIx = await client.ix.resolveMarket({ signer: kp.publicKey, market: marketPubkey, side: "yes" });
+  const resolveSig = await sendAndPoll(conn, kp, [resolveIx], { computeUnits: CU.DEFAULT });
   console.log(`Resolve TX: ${resolveSig}`);
   console.log(`Solscan: ${solscanTx(resolveSig)}`);
 
@@ -200,7 +263,16 @@ async function main() {
 
   // Claim winnings (1 mUSDC per winning YES token left)
   console.log("\n--- Claiming winnings ---");
-  const claimSig = await client.send.claimWinnings(marketPubkey);
+  const claimPre = [];
+  for (const mint of [client.yesMint(marketPubkey), client.noMint(marketPubkey), USDC_MINT]) {
+    claimPre.push(...(await ensureAtaIxs(conn, kp.publicKey, kp.publicKey, mint)));
+  }
+  const claimIx = await client.ix.claimWinnings({
+    signer: kp.publicKey,
+    market: marketPubkey,
+    collateralMint: USDC_MINT,
+  });
+  const claimSig = await sendAndPoll(conn, kp, [...claimPre, claimIx], { computeUnits: CU.HEAVY });
   console.log(`Claim TX: ${claimSig}`);
   console.log(`Solscan: ${solscanTx(claimSig)}`);
 
